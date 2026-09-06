@@ -1,14 +1,20 @@
 /**
  * rate-limiter.cjs — 核心限流逻辑（CJS 版，供 DSH 原生插件复用）
- * 直接移植自 429-throttle-mcp/packages/rate-limiter.js（已审查：零依赖、无副作用）。
- * 滑动窗口 + 令牌桶算法。
+ * 与 429-throttle-mcp/packages/429-throttle-mcp/rate-limiter.js 保持同源。
+ * 滑动窗口日志算法，纯 JS，零依赖。
  */
 
 class RateLimiter {
-  constructor(maxCalls, maxTokens) {
+  /**
+   * @param {number} maxCalls    每分钟最大调用次数
+   * @param {number} maxTokens   每分钟最大 Token 数（请求体 + 响应体）
+   * @param {() => number} [clock] 时间源，默认 Date.now（测试可注入假时钟）
+   */
+  constructor(maxCalls, maxTokens, clock) {
     this.maxCalls = maxCalls;
     this.maxTokens = maxTokens;
     this.windowMs = 60_000;
+    this._now = clock || Date.now;
 
     this.callTimestamps = [];
     this.tokenUsage = [];
@@ -18,7 +24,7 @@ class RateLimiter {
       totalTokens: 0,
       rejectedCalls: 0,
       totalDurationMs: 0,
-      startTime: Date.now(),
+      startTime: this._now(),
     };
     this.latencySamples = [];
     this.tasks = new Map();
@@ -26,8 +32,20 @@ class RateLimiter {
   }
 
   tryConsume(tokens) {
-    const now = Date.now();
+    const now = this._now();
     this._prune(now);
+
+    // 单请求超窗：等待也无法腾出额度，直接专用错误，避免模型空转重试
+    if (tokens > this.maxTokens) {
+      this.stats.rejectedCalls++;
+      return {
+        allowed: false,
+        retryAfterMs: 0,
+        oversize: true,
+        reason: `单次请求预估 ${tokens} token，超过每分钟上限 ${this.maxTokens}，等待也无法通过，请减小请求体`,
+        current: this._currentUsage(),
+      };
+    }
 
     if (this.callTimestamps.length >= this.maxCalls) {
       const oldest = this.callTimestamps[0];
@@ -43,10 +61,10 @@ class RateLimiter {
 
     const currentTokens = this._sumTokens();
     if (currentTokens + tokens > this.maxTokens) {
-      const oldestIdx = this._earliestTokenIndex();
+      // 窗口内最早一条记录腾出后额度即可回收
       const retryAfterMs =
-        oldestIdx >= 0
-          ? Math.max(0, this.callTimestamps[oldestIdx] + this.windowMs - now)
+        this.callTimestamps.length > 0
+          ? Math.max(0, this.callTimestamps[0] + this.windowMs - now)
           : 0;
       this.stats.rejectedCalls++;
       return {
@@ -100,7 +118,7 @@ class RateLimiter {
     this.tasks.set(taskId, {
       id: taskId,
       name: name || "",
-      startedAt: Date.now(),
+      startedAt: this._now(),
       snap: this._statsSnapshot(),
     });
     return { taskId, startedAt: this.tasks.get(taskId).startedAt };
@@ -117,7 +135,7 @@ class RateLimiter {
     const tokensDelta = end.totalTokens - start.totalTokens;
     const rejectedDelta = end.rejectedCalls - start.rejectedCalls;
     const apiTimeMs = end.totalDurationMs - start.totalDurationMs;
-    const wallClockMs = Date.now() - task.startedAt;
+    const wallClockMs = this._now() - task.startedAt;
 
     const avgLat = this.avgLatencyMs;
     const estimatedSerialMs =
@@ -170,11 +188,6 @@ class RateLimiter {
     return sum;
   }
 
-  _earliestTokenIndex() {
-    if (this.tokenUsage.length === 0) return -1;
-    return 0;
-  }
-
   _currentUsage() {
     return {
       calls: {
@@ -191,7 +204,7 @@ class RateLimiter {
   }
 
   snapshot() {
-    const now = Date.now();
+    const now = this._now();
     this._prune(now);
     const usage = this._currentUsage();
 
@@ -217,18 +230,27 @@ class RateLimiter {
         rejectedCalls: this.stats.rejectedCalls,
         totalDurationMs: this.stats.totalDurationMs,
         avgLatencyMs: this.avgLatencyMs,
-        uptime: Math.floor((Date.now() - this.stats.startTime) / 1000),
+        uptime: Math.floor((this._now() - this.stats.startTime) / 1000),
       },
       recommendation,
     };
   }
 
+  /**
+   * 动态调整限流参数。传 undefined 的参数保持当前值不变（「只改其一」的语义下沉到核心类）。
+   */
   updateLimits(maxCalls, maxTokens) {
-    this.maxCalls = maxCalls;
-    this.maxTokens = maxTokens;
+    if (maxCalls !== undefined) this.maxCalls = maxCalls;
+    if (maxTokens !== undefined) this.maxTokens = maxTokens;
   }
 }
 
+/**
+ * 粗略 token 估算。
+ * 中文按 1.5 token/字，英文按 0.75 token/词；另取「字符数/4」兜底，
+ * 防止无空格长文本（Base64、紧凑 JSON）被按 1 个词严重低估。
+ * 若上游响应自带 usage.total_tokens，应优先用真实值（见 throttle.cjs 的 usage 回填）。
+ */
 function estimateTokens(text) {
   if (!text) return 0;
   const chineseChars = (text.match(/[一-鿿]/g) || []).length;
@@ -237,7 +259,9 @@ function estimateTokens(text) {
     .trim()
     .split(/\s+/)
     .filter(Boolean).length;
-  return Math.ceil(chineseChars * 1.5 + otherWords * 0.75);
+  const byWords = chineseChars * 1.5 + otherWords * 0.75;
+  const byChars = text.length / 4;
+  return Math.ceil(Math.max(byWords, byChars));
 }
 
 module.exports = { RateLimiter, estimateTokens };

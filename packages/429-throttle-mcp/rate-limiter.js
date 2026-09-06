@@ -1,7 +1,7 @@
 /**
  * rate-limiter.js — 核心限流逻辑
  * ==============================
- * 滑动窗口 + 令牌桶算法，纯 JS，零依赖。
+ * 滑动窗口日志算法，纯 JS，零依赖。
  * 被 MCP Server 和 DSH Plugin 共同引用，不修改。
  *
  * 线程安全说明：
@@ -13,11 +13,13 @@ class RateLimiter {
   /**
    * @param {number} maxCalls    每分钟最大调用次数
    * @param {number} maxTokens   每分钟最大 Token 数（请求体 + 响应体）
+   * @param {() => number} [clock] 时间源，默认 Date.now（测试可注入假时钟）
    */
-  constructor(maxCalls, maxTokens) {
+  constructor(maxCalls, maxTokens, clock) {
     this.maxCalls = maxCalls;
     this.maxTokens = maxTokens;
     this.windowMs = 60_000; // 60 秒滑动窗口
+    this._now = clock || Date.now;
 
     /** @type {number[]} 每次调用的时间戳 */
     this.callTimestamps = [];
@@ -29,7 +31,7 @@ class RateLimiter {
       totalTokens: 0,
       rejectedCalls: 0,
       totalDurationMs: 0,
-      startTime: Date.now(),
+      startTime: this._now(),
     };
     this.latencySamples = [];
     this.tasks = new Map();
@@ -44,8 +46,20 @@ class RateLimiter {
    * @returns {{allowed: boolean, retryAfterMs?: number, reason?: string, current?: object}}
    */
   tryConsume(tokens) {
-    const now = Date.now();
+    const now = this._now();
     this._prune(now);
+
+    // --- 单请求超窗：等待也无法腾出额度，直接专用错误，避免模型空转重试 ---
+    if (tokens > this.maxTokens) {
+      this.stats.rejectedCalls++;
+      return {
+        allowed: false,
+        retryAfterMs: 0,
+        oversize: true,
+        reason: `单次请求预估 ${tokens} token，超过每分钟上限 ${this.maxTokens}，等待也无法通过，请减小请求体`,
+        current: this._currentUsage(),
+      };
+    }
 
     // --- 检查调用次数 ---
     if (this.callTimestamps.length >= this.maxCalls) {
@@ -63,8 +77,8 @@ class RateLimiter {
     // --- 检查 token 用量 ---
     const currentTokens = this._sumTokens();
     if (currentTokens + tokens > this.maxTokens) {
-      // 找到 token 消耗最早的记录，计算需要等多久才能腾出额度
-      const oldestIdx = this._earliestTokenIndex();
+      // 窗口内最早一条记录腾出后额度即可回收
+      const oldestIdx = this.callTimestamps.length > 0 ? 0 : -1;
       const retryAfterMs =
         oldestIdx >= 0
           ? Math.max(0, this.callTimestamps[oldestIdx] + this.windowMs - now)
@@ -136,7 +150,7 @@ class RateLimiter {
     this.tasks.set(taskId, {
       id: taskId,
       name: name || "",
-      startedAt: Date.now(),
+      startedAt: this._now(),
       snap: this._statsSnapshot(),
     });
     return { taskId, startedAt: this.tasks.get(taskId).startedAt };
@@ -158,7 +172,7 @@ class RateLimiter {
     const tokensDelta = end.totalTokens - start.totalTokens;
     const rejectedDelta = end.rejectedCalls - start.rejectedCalls;
     const apiTimeMs = end.totalDurationMs - start.totalDurationMs;
-    const wallClockMs = Date.now() - task.startedAt;
+    const wallClockMs = this._now() - task.startedAt;
 
     const avgLat = this.avgLatencyMs;
     const estimatedSerialMs =
@@ -213,14 +227,6 @@ class RateLimiter {
     return sum;
   }
 
-  /** 返回 token 消耗最早的记录索引（用于计算等待时间） */
-  _earliestTokenIndex() {
-    if (this.tokenUsage.length === 0) return -1;
-    // tokenUsage 与 callTimestamps 同索引一一对应
-    // 最早的 token 记录就是数组最左侧的
-    return 0;
-  }
-
   /** 当前用量快照（不含队列计数器，避免用户焦虑） */
   _currentUsage() {
     return {
@@ -242,7 +248,7 @@ class RateLimiter {
    * @returns {object}
    */
   snapshot() {
-    const now = Date.now();
+    const now = this._now();
     this._prune(now);
     const usage = this._currentUsage();
 
@@ -268,7 +274,7 @@ class RateLimiter {
         rejectedCalls: this.stats.rejectedCalls,
         totalDurationMs: this.stats.totalDurationMs,
         avgLatencyMs: this.avgLatencyMs,
-        uptime: Math.floor((Date.now() - this.stats.startTime) / 1000),
+        uptime: Math.floor((this._now() - this.stats.startTime) / 1000),
       },
       recommendation,
     };
@@ -276,19 +282,21 @@ class RateLimiter {
 
   /**
    * 动态调整限流参数（对应 set_rate_limit 工具 / 滑块调节）。
-   * @param {number} maxCalls
-   * @param {number} maxTokens
+   * 传 undefined 的参数保持当前值不变（「只改其一」的语义下沉到核心类）。
+   * @param {number} [maxCalls]
+   * @param {number} [maxTokens]
    */
   updateLimits(maxCalls, maxTokens) {
-    this.maxCalls = maxCalls;
-    this.maxTokens = maxTokens;
+    if (maxCalls !== undefined) this.maxCalls = maxCalls;
+    if (maxTokens !== undefined) this.maxTokens = maxTokens;
   }
 }
 
 /**
- * 粗略 token 估算（MVP 版本）。
- * 中文字符每个约 1.5 token，英文单词每个约 0.75 token。
- * 生产环境建议替换为对应模型的精确 tokenizer。
+ * 粗略 token 估算。
+ * 中文按 1.5 token/字，英文按 0.75 token/词；另取「字符数/4」兜底，
+ * 防止无空格长文本（Base64、紧凑 JSON）被按 1 个词严重低估。
+ * 若上游响应自带 usage.total_tokens，应优先用真实值（见 server.js 的 usage 回填）。
  *
  * @param {string} text
  * @returns {number}
@@ -301,7 +309,9 @@ function estimateTokens(text) {
     .trim()
     .split(/\s+/)
     .filter(Boolean).length;
-  return Math.ceil(chineseChars * 1.5 + otherWords * 0.75);
+  const byWords = chineseChars * 1.5 + otherWords * 0.75;
+  const byChars = text.length / 4;
+  return Math.ceil(Math.max(byWords, byChars));
 }
 
 export { RateLimiter, estimateTokens };

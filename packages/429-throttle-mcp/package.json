@@ -13,7 +13,8 @@
     "429-throttle-mcp": "./server.js"
   },
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node rate-limiter.test.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.16.0",

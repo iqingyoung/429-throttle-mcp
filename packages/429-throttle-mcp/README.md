@@ -93,10 +93,14 @@ Monorepo，包含两个独立 npm 包，共享核心限流逻辑：
 |------|------|------|------|
 | `url` | string | ✅ | 目标 API 的完整 URL（仅 http/https） |
 | `method` | string | ❌ | HTTP 方法，默认 GET |
-| `body` | string | ❌ | 请求体，JSON 字符串 |
-| `headers` | string | ❌ | 自定义请求头，JSON 字符串 |
+| `body` | string \| object | ❌ | 请求体，JSON 字符串或对象 |
+| `headers` | string \| object | ❌ | 自定义请求头，JSON 字符串或对象 |
 
-返回：API 响应 + `_meta.rateLimit` 用量快照。如果被限流拒绝，返回 `RATE_LIMIT_EXCEEDED`，包含 `retryAfterSeconds` 建议等待时间。
+返回：API 响应（最多 200KB，超出时带 `truncated: true` 标记）+ `_meta.rateLimit` 用量快照。
+- 被限流拒绝：返回 `RATE_LIMIT_EXCEEDED`，含 `retryAfterSeconds` 建议等待时间。
+- 单次请求预估 token 超过每分钟 TPM 总额：返回 `REQUEST_EXCEEDS_WINDOW`——等待无效，需减小请求体。
+- 响应 token 计量：上游响应自带 `usage.total_tokens` 时优先采用真实值（`_meta.respTokensSource: "usage"`），否则按「中文 1.5/字 + 英文 0.75/词 + 字符数/4 兜底」估算。
+- 重定向：最多跟随 5 次；**跨域跳转自动剥离** `Authorization`、`Cookie`、`X-Api-Key` 等敏感头，防止凭据外泄。
 
 ### `get_rate_limit_status`
 
@@ -261,7 +265,7 @@ node server.js
 
 ## 限流算法
 
-**滑动窗口 + 令牌桶**（Sliding Window + Token Bucket）：维护 60 秒滑动窗口，每次调用记录时间戳和 token 消耗。窗口外的旧记录自动清理。超过限制时计算最早记录的剩余等待时间。
+**滑动窗口日志**（Sliding Window Log）：维护 60 秒滑动窗口，每次调用记录时间戳和 token 消耗。窗口外的旧记录自动清理。超过限制时计算最早记录的剩余等待时间。选择滑动窗口而非令牌桶：上游平台的 TPM 配额本身就是按分钟滚动计数，语义对齐限得更准；令牌桶允许的「突发放量」恰恰是最容易触发上游 429 的模式。
 
 **并发安全**：`tryConsume()` 是同步函数，在 Node.js 单线程事件循环中天然串行化，不会出现竞态条件。
 

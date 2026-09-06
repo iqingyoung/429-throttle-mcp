@@ -55,10 +55,14 @@ function errCode(err) {
 
 /** 流式读取响应体，最多 MAX_RESPONSE_BYTES 字节后取消，内存占用恒定 */
 async function readCapped(resp) {
-  if (!resp.body) return (await resp.text()).slice(0, 10000);
+  if (!resp.body) {
+    const t = await resp.text();
+    return { text: t.slice(0, MAX_RESPONSE_BYTES), truncated: t.length > MAX_RESPONSE_BYTES };
+  }
   const reader = resp.body.getReader();
   const chunks = [];
   let received = 0;
+  let truncated = false;
   try {
     while (received < MAX_RESPONSE_BYTES) {
       const { done, value } = await reader.read();
@@ -66,11 +70,104 @@ async function readCapped(resp) {
       chunks.push(value);
       received += value.length;
     }
-    if (received >= MAX_RESPONSE_BYTES) await reader.cancel();
+    if (received >= MAX_RESPONSE_BYTES) {
+      await reader.cancel();
+      truncated = true;
+    }
   } catch {
     // 读流中断时用已收到的部分即可
   }
-  return Buffer.concat(chunks).toString("utf8", 0, MAX_RESPONSE_BYTES);
+  return { text: Buffer.concat(chunks).toString("utf8", 0, MAX_RESPONSE_BYTES), truncated };
+}
+
+/** 响应敏感头名单：跨 origin 重定向时剥离，防止凭据跟随跳转外泄 */
+const SENSITIVE_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "x-api-key",
+  "api-key",
+  "x-auth-token",
+  "x-access-token",
+  "x-csrf-token",
+]);
+
+/** 入参归一化：headers 支持 JSON 字符串或对象，body 支持 JSON 字符串或对象 */
+function normalizeInputs({ body, headers }) {
+  let headerObj = {};
+  if (headers !== undefined) {
+    if (typeof headers === "string") {
+      try {
+        headerObj = JSON.parse(headers);
+      } catch {
+        return { error: "INVALID_HEADERS", message: "headers JSON 字符串无法解析" };
+      }
+    } else if (typeof headers === "object" && headers !== null) {
+      headerObj = headers;
+    } else {
+      return { error: "INVALID_HEADERS", message: "headers 需为 JSON 字符串或对象" };
+    }
+    for (const [k, v] of Object.entries(headerObj)) {
+      if (typeof v !== "string" && typeof v !== "number") {
+        return { error: "INVALID_HEADERS", message: `请求头 ${k} 的值需为字符串或数字` };
+      }
+    }
+  }
+  let bodyStr;
+  if (body !== undefined && body !== null) {
+    if (typeof body === "string") bodyStr = body;
+    else if (typeof body === "object") {
+      try {
+        bodyStr = JSON.stringify(body);
+      } catch {
+        return { error: "INVALID_BODY", message: "body 对象无法序列化为 JSON" };
+      }
+    } else return { error: "INVALID_BODY", message: "body 需为 JSON 字符串或对象" };
+  }
+  return { headerObj, bodyStr };
+}
+
+/**
+ * 手动跟随重定向（最多 MAX_REDIRECTS 次）：
+ * 跨 origin 跳转时剥离敏感头；301/302/303 降级为 GET 并丢弃 body，307/308 原样重发。
+ */
+const MAX_REDIRECTS = 5;
+
+async function fetchWithRedirects(url, options) {
+  let currentUrl = url;
+  let opts = { ...options, redirect: "manual" };
+  for (let i = 0; i <= MAX_REDIRECTS; i++) {
+    const resp = await fetch(currentUrl, opts);
+    if (![301, 302, 303, 307, 308].includes(resp.status)) return resp;
+    const location = resp.headers.get("location");
+    if (!location) return resp;
+    const next = new URL(location, currentUrl);
+    if (i === MAX_REDIRECTS) {
+      throw Object.assign(new Error("重定向次数超限"), { code: "TOO_MANY_REDIRECTS" });
+    }
+    if (next.origin !== new URL(currentUrl).origin) {
+      const headers = { ...(opts.headers || {}) };
+      for (const h of SENSITIVE_HEADERS) delete headers[h];
+      opts = { ...opts, headers };
+    }
+    if ([301, 302, 303].includes(resp.status)) {
+      opts = { ...opts, method: "GET" };
+      delete opts.body;
+    }
+    currentUrl = next.href;
+  }
+  throw Object.assign(new Error("重定向次数超限"), { code: "TOO_MANY_REDIRECTS" });
+}
+
+/** 响应为 LLM API 时自带 usage.total_tokens，优先用真实值替代粗估 */
+function extractUsageTokens(responseText) {
+  try {
+    const u = JSON.parse(responseText)?.usage;
+    if (u && Number.isFinite(u.total_tokens)) return u.total_tokens;
+  } catch {
+    // 非 JSON 响应走粗估
+  }
+  return null;
 }
 
 // ============================================================
@@ -110,14 +207,21 @@ server.registerTool(
   "call_api",
   {
     description: `通过限流代理发送 HTTP 请求。所有外部 API 调用建议经此工具。
-参数：url（必填）/ method（可选，默认 GET）/ body（可选，JSON 字符串）/ headers（可选，JSON 字符串）。
-返回：API 响应内容 + 速率限制用量快照。被限流时返回 RATE_LIMIT_EXCEEDED 及建议等待秒数。
-仅允许 http/https。请求 30 秒超时，响应最多返回前 10000 字符。`,
+参数：url（必填）/ method（可选，默认 GET）/ body（可选，JSON 字符串或对象）/ headers（可选，JSON 字符串或对象）。
+返回：API 响应内容 + 速率限制用量快照。被限流时返回 RATE_LIMIT_EXCEEDED 及建议等待秒数；
+单次请求超过每分钟 token 总额时返回 REQUEST_EXCEEDS_WINDOW（等待无效，需减小请求体）。
+仅允许 http/https。请求 30 秒超时，最多跟随 5 次重定向（跨域时剥离敏感头），响应最多返回 200KB 并以 truncated 标记截断。`,
     inputSchema: {
       url: z.string().describe("目标 API 的完整 URL"),
       method: z.string().optional().default("GET").describe("HTTP 方法，如 GET / POST / PUT"),
-      body: z.string().optional().describe("请求体，JSON 字符串（POST/PUT 时使用）"),
-      headers: z.string().optional().describe("自定义请求头，JSON 字符串"),
+      body: z
+        .union([z.string(), z.record(z.any())])
+        .optional()
+        .describe("请求体，JSON 字符串或对象（POST/PUT 时使用）"),
+      headers: z
+        .union([z.string(), z.record(z.string())])
+        .optional()
+        .describe("自定义请求头，JSON 字符串或对象"),
     },
     annotations: {
       title: "Rate-limited API Call",
@@ -131,12 +235,24 @@ server.registerTool(
     const blocked = checkUrl(url);
     if (blocked) return text(blocked);
 
+    const norm = normalizeInputs({ body, headers });
+    if (norm.error) return text(norm);
+    const { headerObj, bodyStr } = norm;
+
     // 1. 估算本次请求消耗的 token（请求体 + URL）
-    const reqTokens = estimateTokens(body || "") + estimateTokens(url);
+    const reqTokens = estimateTokens(bodyStr || "") + estimateTokens(url);
     const check = limiter.tryConsume(reqTokens);
 
-    // 2. 限流拒绝 — 告知模型等待时间
+    // 2. 限流拒绝 — 告知模型等待时间；单请求超窗时等待无效，返回专用错误码
     if (!check.allowed) {
+      if (check.oversize) {
+        return text({
+          error: "REQUEST_EXCEEDS_WINDOW",
+          reason: check.reason,
+          current: check.current,
+          suggestion: "减小请求体后重试；等待不会解决此问题。",
+        });
+      }
       const waitSec = Math.ceil(check.retryAfterMs / 1000);
       return text({
         error: "RATE_LIMIT_EXCEEDED",
@@ -147,36 +263,39 @@ server.registerTool(
       });
     }
 
-    // 3. 通过限流 — 实际发送请求（30s 超时 + 流式限量读取）
+    // 3. 通过限流 — 实际发送请求（30s 超时 + 手动跟随重定向 + 流式限量读取）
     try {
       const fetchOptions = {
         method,
         headers: {
           "Content-Type": "application/json",
-          ...(headers ? JSON.parse(headers) : {}),
+          ...headerObj,
         },
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       };
-      if (body && method !== "GET") {
-        fetchOptions.body = body;
+      if (bodyStr && method !== "GET") {
+        fetchOptions.body = bodyStr;
       }
 
       const t0 = Date.now();
-      const resp = await fetch(url, fetchOptions);
-      const responseText = await readCapped(resp);
+      const resp = await fetchWithRedirects(url, fetchOptions);
+      const { text: responseText, truncated } = await readCapped(resp);
       limiter.recordDuration(Date.now() - t0);
 
-      // 4. 扣除响应 token
-      const respTokens = estimateTokens(responseText);
+      // 4. 扣除响应 token：优先用上游 usage 真实值，否则粗估
+      const usageTokens = extractUsageTokens(responseText);
+      const respTokens = usageTokens ?? estimateTokens(responseText);
       limiter.consumeResponseTokens(respTokens);
 
       // 5. 返回结果 + 用量提示
       const snap = limiter.snapshot();
       return text({
         status: resp.status,
-        data: responseText.slice(0, 10000), // 截断过长响应
+        data: responseText,
+        truncated,
         _meta: {
           rateLimit: snap.rateLimit,
+          respTokensSource: usageTokens != null ? "usage" : "estimated",
           hint: `已用 ${snap.rateLimit.calls.used}/${snap.rateLimit.calls.max} 次调用，${snap.rateLimit.tokens.used}/${snap.rateLimit.tokens.max} token。${snap.recommendation}`,
         },
       });
@@ -259,9 +378,9 @@ server.registerTool(
       });
     }
 
-    // 3. 生效
-    const newCalls = callsPerMinute ?? MAX_CALLS;
-    const newTokens = tokensPerMinute ?? MAX_TOKENS;
+    // 3. 生效（只改一个参数时，另一个保持当前值而非启动默认值）
+    const newCalls = callsPerMinute ?? limiter.maxCalls;
+    const newTokens = tokensPerMinute ?? limiter.maxTokens;
     limiter.updateLimits(newCalls, newTokens);
     const snap = limiter.snapshot();
     return text({
@@ -289,7 +408,7 @@ server.registerTool(
     },
     annotations: {
       title: "Begin Task",
-      readOnlyHint: true,
+      readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
       openWorldHint: false,
@@ -312,7 +431,7 @@ server.registerTool(
     },
     annotations: {
       title: "End Task",
-      readOnlyHint: true,
+      readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
       openWorldHint: false,
