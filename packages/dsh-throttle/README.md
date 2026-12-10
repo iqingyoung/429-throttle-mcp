@@ -95,8 +95,10 @@ dsh plugin load dsh-throttle
 | 类型 | MCP Server | DSH Plugin |
 | 通信协议 | MCP stdio JSON-RPC | DSH Plugin API |
 | 安装 | `npm i 429-throttle-mcp` | `npm i dsh-throttle` |
-| 核心代码 | `rate-limiter.js`（共享） | `rate-limiter.js`（共享） |
+| 核心代码 | `packages/core/rate-limiter.js` 派生（ESM） | 同一来源生成的 `lib/rate-limiter.cjs` |
 | GitHub | 主仓库 | 同仓库 |
+
+> 版本号由仓库根目录 `packages/core/version.json` 统一维护，发布前运行 `npm run build` 同步版本并派生核心文件。当前 **v1.3.1**。
 
 ---
 

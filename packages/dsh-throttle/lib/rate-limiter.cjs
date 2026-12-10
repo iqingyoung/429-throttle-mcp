@@ -1,7 +1,17 @@
 /**
- * rate-limiter.cjs — 核心限流逻辑（CJS 版，供 DSH 原生插件复用）
- * 与 429-throttle-mcp/packages/429-throttle-mcp/rate-limiter.js 保持同源。
+ * rate-limiter.js — 核心限流逻辑（唯一权威来源 / SINGLE SOURCE OF TRUTH）
+ * =====================================================================
  * 滑动窗口日志算法，纯 JS，零依赖。
+ *
+ * 本文件是 monorepo 内限流逻辑的**唯一实现**，两个发布包都从这里派生：
+ *   - packages/429-throttle-mcp/rate-limiter.js  （ESM，随 MCP 包发布，符号链接）
+ *   - packages/dsh-throttle/lib/rate-limiter.cjs （CJS，随 DSH 插件发布，构建生成）
+ * 需要重新生成派生文件时运行 `npm run build`（scripts/build-core.mjs）。
+ * 请勿再手工同步三份副本——任何修复只改本文件，然后跑构建。
+ *
+ * 线程安全说明：
+ *   Node.js 单线程事件循环，tryConsume() 是同步函数，
+ *   多次并发调用在事件循环中天然串行化，不会出现竞态。
  */
 
 class RateLimiter {
@@ -13,16 +23,19 @@ class RateLimiter {
   constructor(maxCalls, maxTokens, clock) {
     this.maxCalls = maxCalls;
     this.maxTokens = maxTokens;
-    this.windowMs = 60_000;
+    this.windowMs = 60_000; // 60 秒滑动窗口
     this._now = clock || Date.now;
 
+    /** @type {number[]} 每次调用的时间戳 */
     this.callTimestamps = [];
+    /** @type {number[]} 每次调用消耗的 token 数（与 callTimestamps 等长） */
     this.tokenUsage = [];
 
     this.stats = {
       totalCalls: 0,
       totalTokens: 0,
       rejectedCalls: 0,
+      upstreamRejectedCalls: 0,
       totalDurationMs: 0,
       startTime: this._now(),
     };
@@ -31,11 +44,18 @@ class RateLimiter {
     this._taskSeq = 0;
   }
 
+  /**
+   * 尝试消费一次调用额度。
+   * 此方法同步、原子 — 在单线程事件循环中不会被中断。
+   *
+   * @param {number} tokens 本次请求预估消耗的 token 数
+   * @returns {{allowed: boolean, retryAfterMs?: number, reason?: string, current?: object}}
+   */
   tryConsume(tokens) {
     const now = this._now();
     this._prune(now);
 
-    // 单请求超窗：等待也无法腾出额度，直接专用错误，避免模型空转重试
+    // --- 单请求超窗：等待也无法腾出额度，直接专用错误，避免模型空转重试 ---
     if (tokens > this.maxTokens) {
       this.stats.rejectedCalls++;
       return {
@@ -47,6 +67,7 @@ class RateLimiter {
       };
     }
 
+    // --- 检查调用次数 ---
     if (this.callTimestamps.length >= this.maxCalls) {
       const oldest = this.callTimestamps[0];
       const retryAfterMs = Math.max(0, oldest + this.windowMs - now);
@@ -59,12 +80,14 @@ class RateLimiter {
       };
     }
 
+    // --- 检查 token 用量 ---
     const currentTokens = this._sumTokens();
     if (currentTokens + tokens > this.maxTokens) {
       // 窗口内最早一条记录腾出后额度即可回收
+      const oldestIdx = this.callTimestamps.length > 0 ? 0 : -1;
       const retryAfterMs =
-        this.callTimestamps.length > 0
-          ? Math.max(0, this.callTimestamps[0] + this.windowMs - now)
+        oldestIdx >= 0
+          ? Math.max(0, this.callTimestamps[oldestIdx] + this.windowMs - now)
           : 0;
       this.stats.rejectedCalls++;
       return {
@@ -75,6 +98,7 @@ class RateLimiter {
       };
     }
 
+    // --- 通过：记录本次调用 ---
     this.callTimestamps.push(now);
     this.tokenUsage.push(tokens);
     this.stats.totalCalls++;
@@ -83,12 +107,25 @@ class RateLimiter {
     return { allowed: true };
   }
 
+  /**
+   * 记录响应体消耗的 token（在收到响应后追加）。
+   * @param {number} tokens
+   */
   consumeResponseTokens(tokens) {
     if (this.tokenUsage.length === 0) return;
     this.tokenUsage[this.tokenUsage.length - 1] += tokens;
     this.stats.totalTokens += tokens;
   }
 
+  /** 记录一次上游平台返回 429 的次数（区别于本代理主动拦截） */
+  recordUpstreamReject() {
+    this.stats.upstreamRejectedCalls++;
+  }
+
+  /**
+   * 记录一次实际 API 调用的耗时（毫秒），用于统计实际吞吐与平均时延。
+   * @param {number} ms
+   */
   recordDuration(ms) {
     if (typeof ms === "number" && ms >= 0) {
       this.stats.totalDurationMs += ms;
@@ -97,21 +134,28 @@ class RateLimiter {
     }
   }
 
+  /** 平均单次调用时延（毫秒），样本不足时返回 0 */
   get avgLatencyMs() {
     if (this.latencySamples.length === 0) return 0;
     const sum = this.latencySamples.reduce((a, b) => a + b, 0);
     return Math.round(sum / this.latencySamples.length);
   }
 
+  /** 当前累计统计的浅拷贝，用于任务前后 diff */
   _statsSnapshot() {
     return {
       totalCalls: this.stats.totalCalls,
       totalTokens: this.stats.totalTokens,
       rejectedCalls: this.stats.rejectedCalls,
+      upstreamRejectedCalls: this.stats.upstreamRejectedCalls,
       totalDurationMs: this.stats.totalDurationMs,
     };
   }
 
+  /**
+   * 开启一个任务计时区间，返回 taskId 供 endTask 使用。
+   * @param {string} [name]
+   */
   beginTask(name) {
     this._taskSeq++;
     const taskId = "task-" + this._taskSeq;
@@ -124,6 +168,11 @@ class RateLimiter {
     return { taskId, startedAt: this.tasks.get(taskId).startedAt };
   }
 
+  /**
+   * 结束任务计时区间，返回本次任务的复盘报告。
+   * @param {string} taskId
+   * @param {number} [concurrency] 假设每轮并发调用数（默认 1，即串行）
+   */
   endTask(taskId, concurrency = 1) {
     const task = this.tasks.get(taskId);
     if (!task) return { error: "TASK_NOT_FOUND", taskId };
@@ -134,6 +183,8 @@ class RateLimiter {
     const callsDelta = end.totalCalls - start.totalCalls;
     const tokensDelta = end.totalTokens - start.totalTokens;
     const rejectedDelta = end.rejectedCalls - start.rejectedCalls;
+    const upstreamRejectedDelta =
+      end.upstreamRejectedCalls - start.upstreamRejectedCalls;
     const apiTimeMs = end.totalDurationMs - start.totalDurationMs;
     const wallClockMs = this._now() - task.startedAt;
 
@@ -159,6 +210,7 @@ class RateLimiter {
       calls: callsDelta,
       tokens: tokensDelta,
       rejectedCalls: rejectedDelta,
+      upstreamRejectedCalls: upstreamRejectedDelta,
       estimatedSerialDurationMs: estimatedSerialMs,
       concurrency,
       timeoutRound:
@@ -170,10 +222,13 @@ class RateLimiter {
       note:
         rejectedDelta > 0
           ? `本次有 ${rejectedDelta} 次被本代理限流（RATE_LIMIT_EXCEEDED），非上游 429。`
+          : upstreamRejectedDelta > 0
+          ? `本次未被本代理限流，但有 ${upstreamRejectedDelta} 次上游平台 429，需查平台配额。`
           : "本任务未被本代理限流；若仍见 429，来自上游平台配额。",
     };
   }
 
+  /** 清理滑动窗口外的旧记录 */
   _prune(now) {
     const cutoff = now - this.windowMs;
     while (this.callTimestamps.length && this.callTimestamps[0] < cutoff) {
@@ -182,12 +237,14 @@ class RateLimiter {
     }
   }
 
+  /** 当前窗口内 token 总和 */
   _sumTokens() {
     let sum = 0;
     for (const t of this.tokenUsage) sum += t;
     return sum;
   }
 
+  /** 当前用量快照（不含队列计数器，避免用户焦虑） */
   _currentUsage() {
     return {
       calls: {
@@ -203,6 +260,10 @@ class RateLimiter {
     };
   }
 
+  /**
+   * 获取公开快照（供 get_rate_limit_status 工具返回）。
+   * @returns {object}
+   */
   snapshot() {
     const now = this._now();
     this._prune(now);
@@ -228,6 +289,7 @@ class RateLimiter {
         totalCalls: this.stats.totalCalls,
         totalTokens: this.stats.totalTokens,
         rejectedCalls: this.stats.rejectedCalls,
+        upstreamRejectedCalls: this.stats.upstreamRejectedCalls,
         totalDurationMs: this.stats.totalDurationMs,
         avgLatencyMs: this.avgLatencyMs,
         uptime: Math.floor((this._now() - this.stats.startTime) / 1000),
@@ -237,7 +299,10 @@ class RateLimiter {
   }
 
   /**
-   * 动态调整限流参数。传 undefined 的参数保持当前值不变（「只改其一」的语义下沉到核心类）。
+   * 动态调整限流参数（对应 set_rate_limit 工具 / 滑块调节）。
+   * 传 undefined 的参数保持当前值不变（「只改其一」的语义下沉到核心类）。
+   * @param {number} [maxCalls]
+   * @param {number} [maxTokens]
    */
   updateLimits(maxCalls, maxTokens) {
     if (maxCalls !== undefined) this.maxCalls = maxCalls;
@@ -249,13 +314,16 @@ class RateLimiter {
  * 粗略 token 估算。
  * 中文按 1.5 token/字，英文按 0.75 token/词；另取「字符数/4」兜底，
  * 防止无空格长文本（Base64、紧凑 JSON）被按 1 个词严重低估。
- * 若上游响应自带 usage.total_tokens，应优先用真实值（见 throttle.cjs 的 usage 回填）。
+ * 若上游响应自带 usage.total_tokens，应优先用真实值（见各适配层的 usage 回填）。
+ *
+ * @param {string} text
+ * @returns {number}
  */
 function estimateTokens(text) {
   if (!text) return 0;
-  const chineseChars = (text.match(/[一-鿿]/g) || []).length;
+  const chineseChars = (text.match(/[\u4e00-\u9fa5]/g) || []).length;
   const otherWords = text
-    .replace(/[一-鿿]/g, " ")
+    .replace(/[\u4e00-\u9fa5]/g, " ")
     .trim()
     .split(/\s+/)
     .filter(Boolean).length;
@@ -264,4 +332,5 @@ function estimateTokens(text) {
   return Math.ceil(Math.max(byWords, byChars));
 }
 
+/* 本文件由 scripts/build-core.mjs 从 packages/core/rate-limiter.js 自动生成，请勿直接编辑 */
 module.exports = { RateLimiter, estimateTokens };

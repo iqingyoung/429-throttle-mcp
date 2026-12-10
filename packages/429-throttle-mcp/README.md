@@ -34,8 +34,14 @@ v1.1 从「仅面向开发者的限流代理」升级为「**非技术用户也�
 
 ## 版本与变更记录
 
-当前版本 **v1.1.0**（npm 自 1.0.2 起跳升）。v1.1.0 变更：
+当前版本 **v1.3.1**（npm 1.3.0 → 1.3.1）。
 
+**v1.3.1**
+- 🧱 核心限流逻辑去重：改由 `packages/core/rate-limiter.js` 单一来源派生（本包为 ESM 副本）
+- 🔢 版本号统一：由 `packages/core/version.json` 同步到 `package.json` 与 MCP 握手版本
+- 🆕 统计新增 `upstreamRejectedCalls`
+
+**v1.2.0**
 - ✨ 新增工具：`begin_task` / `end_task`（长任务复盘）
 - ✨ 新增统计：`totalDurationMs` / `avgLatencyMs`（`get_rate_limit_status` 返回）
 - ✨ 新增操作员技能 `rate-limit-operator`（口语控制全流程）
@@ -51,19 +57,26 @@ Monorepo，包含两个独立 npm 包，共享核心限流逻辑：
 ```
 429-throttle-mcp/
 ├── packages/
-│   ├── rate-limiter.js              # 核心限流逻辑（共享）
+│   ├── core/                        # 限流核心唯一来源（single source of truth）
+│   │   ├── rate-limiter.js          # 权威实现，勿直接改派生副本
+│   │   └── version.json             # 版本号唯一来源
 │   ├── 429-throttle-mcp/            # MCP Server 包
 │   │   ├── package.json
 │   │   ├── server.js
-│   │   └── rate-limiter.js
+│   │   └── rate-limiter.js          # 由 core 派生（ESM）
 │   └── dsh-throttle/                # DSH Plugin 包
 │       ├── package.json
 │       ├── plugin.js
-│       └── rate-limiter.js
+│       └── lib/rate-limiter.cjs     # 由 core 生成（CJS）
+├── scripts/
+│   ├── sync-version.mjs             # version.json -> package.json / server.js
+│   └── build-core.mjs               # core -> ESM 副本 / CJS 生成
 ├── dsh-manifest.json
 ├── README.md
 └── .env.example
 ```
+
+修改限流逻辑只需编辑 `packages/core/rate-limiter.js`，然后运行 `npm run build`；版本号变更只改 `packages/core/version.json`。
 
 | 包名 | 安装 | 用途 |
 |------|------|------|

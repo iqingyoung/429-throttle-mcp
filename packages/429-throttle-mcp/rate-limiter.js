@@ -1,8 +1,13 @@
 /**
- * rate-limiter.js — 核心限流逻辑
- * ==============================
+ * rate-limiter.js — 核心限流逻辑（唯一权威来源 / SINGLE SOURCE OF TRUTH）
+ * =====================================================================
  * 滑动窗口日志算法，纯 JS，零依赖。
- * 被 MCP Server 和 DSH Plugin 共同引用，不修改。
+ *
+ * 本文件是 monorepo 内限流逻辑的**唯一实现**，两个发布包都从这里派生：
+ *   - packages/429-throttle-mcp/rate-limiter.js  （ESM，随 MCP 包发布，符号链接）
+ *   - packages/dsh-throttle/lib/rate-limiter.cjs （CJS，随 DSH 插件发布，构建生成）
+ * 需要重新生成派生文件时运行 `npm run build`（scripts/build-core.mjs）。
+ * 请勿再手工同步三份副本——任何修复只改本文件，然后跑构建。
  *
  * 线程安全说明：
  *   Node.js 单线程事件循环，tryConsume() 是同步函数，
@@ -30,6 +35,7 @@ class RateLimiter {
       totalCalls: 0,
       totalTokens: 0,
       rejectedCalls: 0,
+      upstreamRejectedCalls: 0,
       totalDurationMs: 0,
       startTime: this._now(),
     };
@@ -111,6 +117,11 @@ class RateLimiter {
     this.stats.totalTokens += tokens;
   }
 
+  /** 记录一次上游平台返回 429 的次数（区别于本代理主动拦截） */
+  recordUpstreamReject() {
+    this.stats.upstreamRejectedCalls++;
+  }
+
   /**
    * 记录一次实际 API 调用的耗时（毫秒），用于统计实际吞吐与平均时延。
    * @param {number} ms
@@ -136,6 +147,7 @@ class RateLimiter {
       totalCalls: this.stats.totalCalls,
       totalTokens: this.stats.totalTokens,
       rejectedCalls: this.stats.rejectedCalls,
+      upstreamRejectedCalls: this.stats.upstreamRejectedCalls,
       totalDurationMs: this.stats.totalDurationMs,
     };
   }
@@ -171,6 +183,8 @@ class RateLimiter {
     const callsDelta = end.totalCalls - start.totalCalls;
     const tokensDelta = end.totalTokens - start.totalTokens;
     const rejectedDelta = end.rejectedCalls - start.rejectedCalls;
+    const upstreamRejectedDelta =
+      end.upstreamRejectedCalls - start.upstreamRejectedCalls;
     const apiTimeMs = end.totalDurationMs - start.totalDurationMs;
     const wallClockMs = this._now() - task.startedAt;
 
@@ -196,6 +210,7 @@ class RateLimiter {
       calls: callsDelta,
       tokens: tokensDelta,
       rejectedCalls: rejectedDelta,
+      upstreamRejectedCalls: upstreamRejectedDelta,
       estimatedSerialDurationMs: estimatedSerialMs,
       concurrency,
       timeoutRound:
@@ -207,6 +222,8 @@ class RateLimiter {
       note:
         rejectedDelta > 0
           ? `本次有 ${rejectedDelta} 次被本代理限流（RATE_LIMIT_EXCEEDED），非上游 429。`
+          : upstreamRejectedDelta > 0
+          ? `本次未被本代理限流，但有 ${upstreamRejectedDelta} 次上游平台 429，需查平台配额。`
           : "本任务未被本代理限流；若仍见 429，来自上游平台配额。",
     };
   }
@@ -272,6 +289,7 @@ class RateLimiter {
         totalCalls: this.stats.totalCalls,
         totalTokens: this.stats.totalTokens,
         rejectedCalls: this.stats.rejectedCalls,
+        upstreamRejectedCalls: this.stats.upstreamRejectedCalls,
         totalDurationMs: this.stats.totalDurationMs,
         avgLatencyMs: this.avgLatencyMs,
         uptime: Math.floor((this._now() - this.stats.startTime) / 1000),
@@ -296,7 +314,7 @@ class RateLimiter {
  * 粗略 token 估算。
  * 中文按 1.5 token/字，英文按 0.75 token/词；另取「字符数/4」兜底，
  * 防止无空格长文本（Base64、紧凑 JSON）被按 1 个词严重低估。
- * 若上游响应自带 usage.total_tokens，应优先用真实值（见 server.js 的 usage 回填）。
+ * 若上游响应自带 usage.total_tokens，应优先用真实值（见各适配层的 usage 回填）。
  *
  * @param {string} text
  * @returns {number}

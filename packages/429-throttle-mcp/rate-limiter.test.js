@@ -119,3 +119,59 @@ test("snapshot：过期记录被清理，用量随之回落", () => {
   c.advance(61_000);
   assert.equal(rl.snapshot().rateLimit.tokens.used, 0);
 });
+
+// ------------------------------------------------------------------
+// 单源一致性：本文件必须是 packages/core/rate-limiter.js 的派生副本。
+// 若有人直接改这里而没改 core，下面的断言会失败，防止三份实现漂移。
+// ------------------------------------------------------------------
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { dirname, resolve } from "node:path";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(here, "../..");
+const SOURCE = resolve(REPO_ROOT, "packages/core/rate-limiter.js");
+const CJS_DERIVED = resolve(REPO_ROOT, "packages/dsh-throttle/lib/rate-limiter.cjs");
+
+test("单源校验：MCP 包内 rate-limiter.js 与 core 来源逐字节一致", async () => {
+  const [derived, source] = await Promise.all([
+    readFile(resolve(here, "rate-limiter.js"), "utf8"),
+    readFile(SOURCE, "utf8"),
+  ]);
+  assert.equal(
+    derived,
+    source,
+    "packages/429-throttle-mcp/rate-limiter.js 已被手工改动；请改 packages/core/rate-limiter.js 后运行 npm run build"
+  );
+});
+
+test("CJS 派生：dsh-throttle 的 rate-limiter.cjs 与 core 同源且行为一致", async () => {
+  const { createRequire } = await import("node:module");
+  const require = createRequire(import.meta.url);
+  const cjsPath = CJS_DERIVED;
+  const { RateLimiter: CjsLimiter } = require(cjsPath);
+  // 行为对齐：同样的窗口拒绝逻辑
+  let now = 1_000_000;
+  const clock = () => now;
+  const a = new RateLimiter(2, 10_000, clock);
+  const b = new CjsLimiter(2, 10_000, clock);
+  assert.equal(a.tryConsume(10).allowed, true);
+  assert.equal(b.tryConsume(10).allowed, true);
+  assert.equal(a.tryConsume(10).allowed, true);
+  assert.equal(b.tryConsume(10).allowed, true);
+  assert.equal(a.tryConsume(10).allowed, false);
+  assert.equal(b.tryConsume(10).allowed, false);
+  assert.equal(b.stats.upstreamRejectedCalls, 0);
+});
+
+test("上游 429 计数独立于本代理拦截计数", () => {
+  const rl = new RateLimiter(10, 1000, fakeClock().now);
+  assert.equal(rl.stats.rejectedCalls, 0);
+  assert.equal(rl.stats.upstreamRejectedCalls, 0);
+  rl.recordUpstreamReject();
+  rl.tryConsume(100);
+  rl.tryConsume(100);
+  rl.tryConsume(100); // 未超限，不计 rejected
+  assert.equal(rl.stats.upstreamRejectedCalls, 1);
+  assert.equal(rl.snapshot().stats.upstreamRejectedCalls, 1);
+});
