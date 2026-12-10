@@ -1,16 +1,19 @@
 {
   "name": "429-throttle-mcp",
-  "version": "1.2.0",
+  "version": "1.3.1",
   "private": true,
   "description": "Monorepo: 429-throttle-mcp (MCP Server) + dsh-throttle (DeepSeek Harness Plugin) + rate-limit-operator 技能",
   "workspaces": [
+    "packages/core",
     "packages/429-throttle-mcp",
     "packages/dsh-throttle"
   ],
   "scripts": {
+    "build": "node scripts/sync-version.mjs && node scripts/build-core.mjs",
+    "sync-version": "node scripts/sync-version.mjs",
     "start:mcp": "node packages/429-throttle-mcp/server.js",
     "start:dsh": "node packages/dsh-throttle/plugin.js",
-    "test": "node --test"
+    "test": "npm run build && node --test"
   },
   "engines": {
     "node": ">=18"

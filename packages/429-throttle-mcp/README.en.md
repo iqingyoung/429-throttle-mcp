@@ -34,8 +34,14 @@ v1.1 upgrades the project from a "developer-only throttle proxy" to a **control 
 
 ## Version & Changelog
 
-Current version **v1.1.0** (npm bumped from 1.0.2). v1.1.0 changes:
+Current version **v1.3.1** (npm 1.3.0 → 1.3.1).
 
+**v1.3.1**
+- 🧱 Deduplicated core limiter: derived from `packages/core/rate-limiter.js` (this package ships the ESM copy)
+- 🔢 Unified version: synced from `packages/core/version.json` to `package.json` and the MCP handshake version
+- 🆕 New stat `upstreamRejectedCalls`
+
+**v1.2.0**
 - ✨ New tools: `begin_task` / `end_task` (long-task review)
 - ✨ New stats: `totalDurationMs` / `avgLatencyMs` (in `get_rate_limit_status`)
 - ✨ New operator skill `rate-limit-operator` (plain-language control)

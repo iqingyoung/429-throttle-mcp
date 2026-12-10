@@ -37,8 +37,15 @@ v1.1 从「仅面向开发者的限流代理」升级为「**非技术用户也�
 
 ## 版本与变更记录
 
-当前版本 **v1.1.0**（npm 自 1.0.2 起跳升）。v1.1.0 变更：
+当前版本 **v1.3.1**（npm 1.3.0 → 1.3.1）。
 
+**v1.3.1**
+- 🧱 核心限流逻辑去重：`packages/core/rate-limiter.js` 成为唯一来源，MCP 包与 DSH 包分别派生为 ESM / CJS（`npm run build`）
+- 🔢 版本号统一映射：以 `packages/core/version.json` 为准，同步到各 `package.json` 与 MCP server 握手版本
+- 🆕 统计新增 `upstreamRejectedCalls`（上游平台 429 计数），与本代理拦截的 `rejectedCalls` 区分
+- 📦 monorepo 增加 `packages/core` workspace
+
+**v1.2.0**
 - ✨ 新增工具：`begin_task` / `end_task`（长任务复盘）
 - ✨ 新增统计：`totalDurationMs` / `avgLatencyMs`（`get_rate_limit_status` 返回）
 - ✨ 新增操作员技能 `rate-limit-operator`（口语控制全流程）

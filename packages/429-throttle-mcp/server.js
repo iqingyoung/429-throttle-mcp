@@ -175,7 +175,7 @@ function extractUsageTokens(responseText) {
 // ============================================================
 const server = new McpServer({
   name: "429-throttle-mcp",
-  version: "1.2.0",
+  version: "1.3.1",
 });
 
 const limiter = new RateLimiter(MAX_CALLS, MAX_TOKENS);
